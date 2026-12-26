@@ -16,7 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -29,14 +29,23 @@ jobs:
           cargo test --locked -q -p biome_js_analyze -- use_consistent_type_definitions > /tmp/red 2>&1 && exit 1
           tail -80 /tmp/red
           grep -q 'comments_ts.*FAILED\|comments_ts.*panicked' /tmp/red
+      - uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-13741-red
       - name: CLI regressions
         run: |
           cargo build --locked -q --bin biome
+          mkdir -p /tmp/regression
+          cd /tmp/regression
           for i in 1 2; do
-            if [ "$i" = 1 ]; then head -4 crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts > /tmp/demo.ts; else tail -1 crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts > /tmp/demo.ts; fi
-            target/debug/biome lint --only=style/useConsistentTypeDefinitions --write --unsafe /tmp/demo.ts || true
-            cat /tmp/demo.ts
-            if [ "$i" = 1 ]; then grep -F 'comment{' /tmp/demo.ts; else ! grep -F '/* a comment */' /tmp/demo.ts; fi
+            if [ "$i" = 1 ]; then head -4 $GITHUB_WORKSPACE/crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts > demo.ts; else tail -1 $GITHUB_WORKSPACE/crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts > demo.ts; fi
+            $GITHUB_WORKSPACE/target/debug/biome lint --only=style/useConsistentTypeDefinitions --write --unsafe demo.ts || true
+            cat demo.ts
+            if [ "$i" = 1 ]; then grep -F 'comment{' demo.ts; else ! grep -F '/* a comment */' demo.ts; fi
           done
       - uses: actions/setup-node@v4
         with:
