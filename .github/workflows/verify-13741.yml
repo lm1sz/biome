@@ -43,6 +43,31 @@ jobs:
         run: |
           cargo insta pending-snapshots --workspace
           for f in crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/{comments,invalid}.ts.snap; do cargo insta review --workspace --snapshot "$f" </dev/null; done
+      - name: Accept only reviewed hashes
+        run: |
+          cd crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/
+          echo '039d65795e1a79cdce70122f5caaa9cbaffa717f6a1a0199531477541eaaa95c  comments.ts.snap.new' | sha256sum -c -
+          echo 'fae8c40ea9c48723309d6d750fc24bfd4c4dc5c3e50e9e38a93a1ec2d9243abf  invalid.ts.snap.new' | sha256sum -c -
+          cd "$GITHUB_WORKSPACE"
+          for f in crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/{comments,invalid}.ts.snap; do cargo insta accept --workspace --snapshot "$f"; done
+          cargo insta pending-snapshots --workspace
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          for name in ['comments','invalid']:
+              p=Path('crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/'+name+'.ts.snap')
+              print('ACCEPTED',p.name,json.dumps(p.read_text(),ensure_ascii=False))
+          PY
+          git add crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/{comments,invalid}.ts.snap
+      - name: Rule tests
+        run: |
+          touch crates/biome_js_analyze/tests/spec_tests.rs
+          cargo test --locked -q -p biome_js_analyze -- use_consistent_type_definitions | tee /tmp/rule
+          grep -q '7 passed' /tmp/rule
+      - name: Full crate
+        run: cargo test --locked -q -p biome_js_analyze > /tmp/crate 2>&1 && grep 'test result:' /tmp/crate || (tail -60 /tmp/crate; exit 1)
+      - name: Compile
+        run: cargo check --locked -q -p biome_js_analyze --all-targets
       - name: Check CLI and TypeScript
         run: |
           cargo build -q --locked --bin biome
@@ -72,6 +97,9 @@ jobs:
           'type Foo = { a: string } /* end */; // tail',
           'type Foo = { a: string } // tail',
           'type Foo = { a: string }\n/* next */; // tail',
+          'type   Foo\n  =\n  { a: number }  ;',
+          'type Foo = { a: number } // end\n; // final',
+          'export type /* A */ Foo<T> /* B */ = /* C */ { /* D */ a: T; /* E */ b: T } /* F */; // G',
           'interface Foo /* A */ { /* B */ a: string; }',
           ]
           def fix(src,rev):
@@ -90,9 +118,25 @@ jobs:
                   assert comments(src)==comments(out)
                   if i in [7,10]: assert out==src
                   else: assert ('type Foo' if rev else 'interface') in out
+                  if i==15: assert out=='interface Foo{a: number \n}',repr(out)
                   if i==0: assert '// a comment'+eol in out
                   assert out==fix(out,rev)
                   sp.run([cli,'format','--stdin-file-path=check13741.ts'],input=out.encode(),stdout=sp.PIPE,check=True)
                   sp.run(['tsc','--noEmit','--skipLibCheck','--strict',str(p)],check=True)
           p.unlink()
           PY
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - run: pnpm install --frozen-lockfile > /tmp/install || (tail -30 /tmp/install; exit 1)
+      - name: Format and generate
+        run: |
+          just f > /tmp/fmt 2>&1 || (tail -40 /tmp/fmt; exit 1)
+          git diff --exit-code --stat
+          just gen-analyzer > /tmp/gen 2>&1 || (tail -50 /tmp/gen; exit 1)
+          git diff --exit-code --stat
+          git status --short
+      - name: Workspace lint
+        if: success() || failure()
+        run: just l > /tmp/lint 2>&1 || (tail -60 /tmp/lint; exit 1)
