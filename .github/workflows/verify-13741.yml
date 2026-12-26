@@ -16,7 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry
@@ -24,34 +24,75 @@ jobs:
             target
           key: check-13741-${{ github.run_id }}
           restore-keys: check-13741-
-      - name: Reproduce
+      - name: Generate and inspect pending snapshots
         run: |
-          cargo test --locked -q -p biome_js_analyze -- use_consistent_type_definitions > /tmp/red 2>&1 && exit 1
-          tail -80 /tmp/red
-          grep -q 'comments_ts.*FAILED\|comments_ts.*panicked' /tmp/red
-      - uses: actions/cache/save@v4
+          touch crates/biome_js_analyze/tests/spec_tests.rs
+          INSTA_UPDATE=new cargo test -q --locked -p biome_js_analyze -- use_consistent_type_definitions > /tmp/result 2>&1 || tail -90 /tmp/result
+          python3 - <<'PY'
+          from pathlib import Path
+          import json,hashlib
+          for p in Path('crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/').glob('*.snap.new'):
+              print('PENDING',p.name,hashlib.sha256(p.read_bytes()).hexdigest(),json.dumps(p.read_text(),ensure_ascii=False))
+          PY
+          test -e crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts.snap.new
+          test -e crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/invalid.ts.snap.new
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: check-13741-red
-      - name: CLI regressions
+          tool: cargo-insta@1.48.0
+      - name: Review
         run: |
-          cargo build --locked -q --bin biome
+          cargo insta pending-snapshots --workspace
+          for f in crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/{comments,invalid}.ts.snap; do cargo insta review --workspace --snapshot "$f" </dev/null; done
+      - name: Check CLI and TypeScript
+        run: |
+          cargo build -q --locked --bin biome
+          export PATH="$GITHUB_WORKSPACE/target/debug:$PATH"
           mkdir -p /tmp/regression
           cd /tmp/regression
-          for i in 1 2; do
-            if [ "$i" = 1 ]; then head -4 $GITHUB_WORKSPACE/crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts > demo.ts; else tail -1 $GITHUB_WORKSPACE/crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts > demo.ts; fi
-            $GITHUB_WORKSPACE/target/debug/biome lint --only=style/useConsistentTypeDefinitions --write --unsafe demo.ts || true
-            cat demo.ts
-            if [ "$i" = 1 ]; then grep -F 'comment{' demo.ts; else ! grep -F '/* a comment */' demo.ts; fi
-          done
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-      - run: |
-          pnpm install --frozen-lockfile > /tmp/install
-          just new-changeset-empty
-          git ls-files --others --exclude-standard .changeset/
+          cp "$GITHUB_WORKSPACE/crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/invalidType.options.json" reverse.json
+          if ! command -v tsc; then npm install --prefix /tmp/check-ts --ignore-scripts typescript@5.9.3; export PATH="/tmp/check-ts/node_modules/.bin:$PATH"; fi
+          tsc -v
+          python3 - <<'PY'
+          import subprocess as sp, re, pathlib, json
+          cli = 'biome'
+          p = pathlib.Path('check13741.ts')
+          cases = [
+          'type Foo // a comment\n  = { a: string };\nexport const foo: Foo = { a: "x" };',
+          'type Foo = /* a comment */ { a: string };',
+          'type Foo /* before */ = /* after */ { /* inside */ a: string };',
+          'type Foo\n  /* before */ = // after\n  /* brace */ { a: number };',
+          'type Foo = // A\n // B\n /* C */ { // D\n a: number; // E\n};',
+          'export type Foo<T> // one\n = /* two */ /* three */ { x: T; y: { z: T } };',
+          'type Foo=/*A*/{a:number;/*B*/b:boolean};',
+          'type Foo = /* empty */ {};',
+          'type Foo = { a: number };',
+          'type Foo = {\n a: string;\n b: number;\n};',
+          'type Foo = { a: number } | string;',
+          'type /* name */ Foo = { a: string };',
+          'type Foo = { a: string } /* end */; // tail',
+          'type Foo = { a: string } // tail',
+          'type Foo = { a: string }\n/* next */; // tail',
+          'interface Foo /* A */ { /* B */ a: string; }',
+          ]
+          def fix(src,rev):
+              p.write_bytes(src.encode())
+              cmd = [cli,'lint','--only=style/useConsistentTypeDefinitions','--write','--unsafe',str(p)]
+              if rev: cmd += ['--config-path=reverse.json']
+              sp.run(cmd,check=True,stdout=sp.PIPE)
+              return p.read_bytes().decode()
+          def comments(src): return re.findall(r'//[^\r\n]*|/\*.*?\*/',src,re.S)
+          for eol in ['\n','\r\n']:
+              for i,case in enumerate(cases):
+                  src=case.replace('\n',eol)
+                  rev=src.startswith('interface')
+                  out=fix(src,rev)
+                  print(i,repr(out),flush=True)
+                  assert comments(src)==comments(out)
+                  if i in [7,10]: assert out==src
+                  else: assert ('type Foo' if rev else 'interface') in out
+                  if i==0: assert '// a comment'+eol in out
+                  assert out==fix(out,rev)
+                  sp.run([cli,'format','--stdin-file-path=check13741.ts'],input=out.encode(),stdout=sp.PIPE,check=True)
+                  sp.run(['tsc','--noEmit','--skipLibCheck','--strict',str(p)],check=True)
+          p.unlink()
+          PY

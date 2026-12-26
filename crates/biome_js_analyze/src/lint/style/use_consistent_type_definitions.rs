@@ -9,7 +9,10 @@ use biome_js_syntax::{
     AnyJsDeclarationClause, AnyTsType, AnyTsTypeMember, JsSyntaxKind, TsInterfaceDeclaration,
     TsTypeAliasDeclaration,
 };
-use biome_rowan::{AstNode, AstNodeList, BatchMutationExt, TriviaPieceKind};
+use biome_rowan::{
+    AstNode, AstNodeList, BatchMutationExt, TriviaPieceKind, chain_trivia_pieces,
+    trim_leading_trivia_pieces,
+};
 use biome_rule_options::use_consistent_type_definitions::{
     ConsistentTypeDefinition, UseConsistentTypeDefinitionsOptions,
 };
@@ -159,7 +162,7 @@ impl Rule for UseConsistentTypeDefinitions {
             }
             DeclarationType::TypeAlias(type_alias) => {
                 let interface_decl = convert_type_alias_to_interface(type_alias)?;
-                mutation.replace_node(
+                mutation.replace_node_discard_trivia(
                     AnyJsDeclarationClause::TsTypeAliasDeclaration(type_alias.clone()),
                     AnyJsDeclarationClause::TsInterfaceDeclaration(interface_decl),
                 );
@@ -232,13 +235,33 @@ fn convert_type_alias_to_interface(
     // Only convert if it's an object type
     if let AnyTsType::TsObjectType(object_type) = ty {
         let members = object_type.members();
+        let eq = type_alias.eq_token().ok()?;
+        let mut l_curly = object_type.l_curly_token().ok()?;
+        let mut r_curly = object_type.r_curly_token().ok()?;
+
+        // The newline ending a line comment on the name belongs to the next token.
+        if !eq.leading_trivia().is_empty() || eq.has_trailing_comments() {
+            l_curly = l_curly.prepend_trivia_pieces(chain_trivia_pieces(
+                eq.leading_trivia().pieces(),
+                trim_leading_trivia_pieces(eq.trailing_trivia().pieces()),
+            ));
+        }
+        if !l_curly.has_trailing_comments() && !l_curly.trailing_trivia().is_empty() {
+            l_curly = l_curly.with_trailing_trivia([]);
+        }
+        if let Some(semicolon) = type_alias.semicolon_token() {
+            r_curly = r_curly.append_trivia_pieces(chain_trivia_pieces(
+                semicolon.leading_trivia().pieces(),
+                semicolon.trailing_trivia().pieces(),
+            ));
+        }
 
         // Check if this is an inline type (all on one line)
         let object_text = object_type.syntax().to_string();
         let is_inline = !object_text.contains('\n');
 
         // For inline types, we need to add proper formatting
-        let (members, l_curly_token, r_curly_token) = if is_inline && !members.is_empty() {
+        let (members, r_curly_token) = if is_inline && !members.is_empty() {
             // For inline types like { x: number; y: number; }, we need to:
             // 1. Add a newline after the opening brace
             // 2. Ensure each member is on its own line with indentation
@@ -287,6 +310,7 @@ fn convert_type_alias_to_interface(
                 // For property signature members, clean up the separator token
                 if let AnyTsTypeMember::TsPropertySignatureTypeMember(prop) = &updated_member
                     && let Some(sep_token) = prop.separator_token()
+                    && !sep_token.has_trailing_comments()
                 {
                     // Remove any trailing whitespace from the separator (semicolon)
                     let clean_sep = sep_token.with_trailing_trivia([]);
@@ -306,33 +330,30 @@ fn convert_type_alias_to_interface(
 
             let new_members = make::ts_type_member_list(formatted_members);
 
-            (
-                new_members,
-                make::token(JsSyntaxKind::L_CURLY),
-                make::token(JsSyntaxKind::R_CURLY).with_leading_newline(),
-            )
+            (new_members, r_curly.with_leading_newline())
         } else {
             // For already multiline types, preserve the formatting
-            let r_curly = object_type.r_curly_token().ok()?;
             let has_newline = r_curly
                 .leading_trivia()
                 .pieces()
                 .any(|piece| piece.is_newline() || piece.text().contains('\n'));
 
             let r_curly_token = if has_newline {
-                make::token(JsSyntaxKind::R_CURLY)
-                    .with_leading_trivia_pieces(r_curly.leading_trivia().pieces())
+                r_curly
             } else {
-                make::token(JsSyntaxKind::R_CURLY).with_leading_newline()
+                r_curly.with_leading_newline()
             };
 
-            (members, make::token(JsSyntaxKind::L_CURLY), r_curly_token)
+            (members, r_curly_token)
         };
 
+        let type_token = type_alias.type_token().ok()?;
         let mut interface_builder = make::ts_interface_declaration(
-            make::token(JsSyntaxKind::INTERFACE_KW).with_trailing_space(),
+            make::token(JsSyntaxKind::INTERFACE_KW)
+                .with_leading_trivia_pieces(type_token.leading_trivia().pieces())
+                .with_trailing_trivia_pieces(type_token.trailing_trivia().pieces()),
             id,
-            l_curly_token,
+            l_curly,
             members,
             r_curly_token,
         );
