@@ -1,0 +1,48 @@
+name: Verify 13741
+on:
+  push:
+    branches: [validate/biome-13741]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-13741-${{ github.run_id }}
+          restore-keys: check-13741-
+      - name: Reproduce
+        run: |
+          cargo test --locked -q -p biome_js_analyze -- use_consistent_type_definitions > /tmp/red 2>&1 && exit 1
+          tail -80 /tmp/red
+          grep -q 'comments_ts.*FAILED\|comments_ts.*panicked' /tmp/red
+      - name: CLI regressions
+        run: |
+          cargo build --locked -q --bin biome
+          for i in 1 2; do
+            if [ "$i" = 1 ]; then head -4 crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts > /tmp/demo.ts; else tail -1 crates/biome_js_analyze/tests/specs/style/useConsistentTypeDefinitions/comments.ts > /tmp/demo.ts; fi
+            target/debug/biome lint --only=style/useConsistentTypeDefinitions --write --unsafe /tmp/demo.ts || true
+            cat /tmp/demo.ts
+            if [ "$i" = 1 ]; then grep -F 'comment{' /tmp/demo.ts; else ! grep -F '/* a comment */' /tmp/demo.ts; fi
+          done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - run: |
+          pnpm install --frozen-lockfile > /tmp/install
+          just new-changeset-empty
+          git ls-files --others --exclude-standard .changeset/
